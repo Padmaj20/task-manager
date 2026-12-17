@@ -163,6 +163,42 @@ Wait for `EXECUTION SUCCESS`, then open the project dashboard. Settings are in
 `sonar-project.properties` and `.coveragerc` (relative paths so the Linux scanner can match
 `coverage.xml`). Stop it with `docker compose -f docker-compose.sonar.yml stop`.
 
+## CI/CD pipeline (GitHub Actions)
+
+Defined in `.github/workflows/ci.yml`. It runs on every push to `main` or `dev` and on pull
+requests into `main`. Each job runs on a fresh GitHub-hosted Linux machine that is deleted
+afterwards, so nothing depends on a developer's PC.
+
+```
+lint --+
+       +--> sonar --> build --> deploy
+test --+
+```
+
+| Job | What it does | Fails when |
+|---|---|---|
+| `lint` | `ruff check .` (rules in `ruff.toml`) | any lint finding |
+| `test` | starts a throwaway Postgres, runs all tests, saves `coverage.xml` | a test fails or coverage is below 80% |
+| `sonar` | starts a temporary SonarQube, sets its own random login and token, scans the code and coverage | the quality gate fails, or there is any bug or vulnerability |
+| `build` | builds the Docker image; on `main` also pushes it to GitHub Container Registry | the image does not build |
+| `deploy` (`main` only) | pulls the pushed image, starts the whole stack (Nginx, 2 app replicas, Postgres), logs in through Nginx, checks the HTTP-to-HTTPS redirect and that both replicas answer | the stack does not start or a check fails |
+
+- **Image:** `ghcr.io/padmaj20/task-manager`, tagged `latest` and with the commit id
+  (`docker pull ghcr.io/padmaj20/task-manager:latest`). Pushed only from `main`.
+- **See a run:** repo **Actions** tab, then **CI**, then click a run and a job to read its log.
+- **Secrets:** none are stored in the repo. The database password, JWT secret, admin password
+  and SonarQube login are random values created inside each job. The registry login uses
+  GitHub's built-in token.
+- **"Deploy" is a smoke test on the CI machine,** not a long-running server. To deploy to a real
+  host, replace the "Start the stack" step in the `deploy` job (for example SSH in and run
+  `docker compose pull && docker compose up -d`).
+- **SonarQube check:** the default quality gate only judges new code, which is empty on a fresh
+  server, so the `sonar` job also fails directly on any bug or vulnerability.
+- The workflow uses `checkout@v4`, `setup-python@v5`, `upload-artifact@v4`,
+  `download-artifact@v4`, `setup-buildx-action@v3`, `login-action@v3` and
+  `build-push-action@v6`. If a run fails with "unable to resolve action", bump that action to
+  its current major version.
+
 ## Using it
 
 1. In `/docs` click **Authorize**, enter the admin email in `username` and the password.
@@ -212,6 +248,7 @@ app/
 migrations/        Alembic migrations (run: python -m alembic upgrade head)
 scripts/           create_admin.py
 tests/             pytest suite (own test database)
+.github/workflows/ CI/CD pipeline (ci.yml)
 nginx/             nginx.conf (+ certs/, git-ignored)
 Dockerfile, docker-compose.yml, docker-compose.sonar.yml, sonar-project.properties
 ```
