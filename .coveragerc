@@ -1,0 +1,6 @@
+# Coverage settings (read automatically by pytest-cov).
+[run]
+# Record file paths relative to the project folder instead of absolute ones.
+# Needed so the SonarQube scanner (which runs in a Linux container and sees
+# the project at /usr/src) can match coverage.xml entries to source files.
+relative_files = True

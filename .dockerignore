@@ -1,0 +1,20 @@
+# Keep secrets and junk out of the image. Anything not copied by the
+# Dockerfile is already excluded; this also keeps the build context small.
+.env
+.env.*
+!.env.example
+.sonar_token
+.scannerwork/
+.git/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+tests/
+docker-compose*.yml
+Dockerfile
+sonar-project.properties
+README.md

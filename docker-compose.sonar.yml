@@ -1,0 +1,29 @@
+# SonarQube server for local code analysis (Step 2.7).
+# Start:  docker compose -f docker-compose.sonar.yml up -d
+# Open:   http://localhost:9000
+# Remove: docker compose -f docker-compose.sonar.yml down      (keeps data)
+#         docker compose -f docker-compose.sonar.yml down -v   (deletes data too)
+#
+# ASSUMES: port 9000 is free on the host. If not, change the left-hand number
+#          below (e.g. "9001:9000") and use that port everywhere else.
+# ASSUMES: the "community" tag is the free edition and is what you want; it has
+#          no branch analysis, which is fine for a single local project.
+services:
+  sonarqube:
+    image: sonarqube:community
+    container_name: taskmanager-sonarqube
+    ports:
+      - "9000:9000"
+    environment:
+      # Run without the extra "bootstrap checks" that fail on Docker Desktop.
+      # Fine for local use only; never use this for a shared/production server.
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+      - sonarqube_extensions:/opt/sonarqube/extensions
+      - sonarqube_logs:/opt/sonarqube/logs
+
+volumes:
+  sonarqube_data:
+  sonarqube_extensions:
+  sonarqube_logs:

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+.sonar_token
+.scannerwork/
+nginx/certs/

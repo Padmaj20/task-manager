@@ -1,0 +1,252 @@
+# CI/CD pipeline for GitHub Actions.
+#
+#   lint --+
+#          +--> sonar --> build (+ push image on main) --> deploy (smoke test, main only)
+#   test --+
+#
+# ASSUMES: the action versions below (checkout v4, setup-python v5, login v3,
+#          buildx v3, build-push v6) still exist. If a step fails with "unable to
+#          resolve action", bump to the current major version.
+# ASSUMES: the default branch is "main". Images are pushed only from main.
+
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+# Least privilege by default; jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older, still-running pipeline.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------- 1. lint
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install ruff (version pinned in requirements-dev.txt)
+        run: pip install "$(grep -i '^ruff==' requirements-dev.txt)"
+      - name: Lint
+        run: ruff check .
+
+  # ---------------------------------------------------------------- 2. test
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A throwaway Postgres, started fresh for every run and deleted afterwards.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres   # throwaway CI database only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The tests append "_test" to this database name and create it themselves,
+      # so they never touch the "taskmanager" database.
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/taskmanager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Run tests (fail if coverage drops below 80%)
+        run: python -m pytest --cov-fail-under=80
+      - name: Keep the coverage report for the SonarQube job
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: error
+
+  # -------------------------------------------------------------- 3. sonar
+  sonar:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-xml
+
+      # A temporary SonarQube server that lives only for this job.
+      # SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: skips host-setting checks that fail in
+      # containers; fine for a throwaway server, never for a shared one.
+      - name: Start SonarQube
+        run: |
+          docker run -d --name sonarqube -p 9000:9000 \
+            -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true sonarqube:community
+          for i in $(seq 1 90); do
+            status=$(curl -s http://localhost:9000/api/system/status | jq -r .status 2>/dev/null || true)
+            echo "attempt $i: ${status:-no response}"
+            [ "$status" = "UP" ] && exit 0
+            sleep 5
+          done
+          echo "SonarQube did not become ready"; docker logs sonarqube | tail -50; exit 1
+
+      # The fresh server has the default login admin/admin and forces a change.
+      # Set a random password and make a token, both kept only in this job.
+      - name: Set up SonarQube login and token
+        run: |
+          NEW_PW="Ci-Aa1-$(openssl rand -hex 16)"
+          echo "::add-mask::$NEW_PW"
+          curl -fsS -u admin:admin -X POST http://localhost:9000/api/users/change_password \
+            -d login=admin -d previousPassword=admin -d "password=$NEW_PW"
+          TOKEN=$(curl -fsS -u "admin:$NEW_PW" -X POST http://localhost:9000/api/user_tokens/generate \
+            -d name=ci | jq -r .token)
+          echo "::add-mask::$TOKEN"
+          test -n "$TOKEN" && test "$TOKEN" != "null"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      # Same scanner image and settings (sonar-project.properties) as the local scan.
+      # qualitygate.wait makes this step fail if the quality gate fails.
+      - name: Scan
+        run: |
+          docker run --rm --network host -e SONAR_TOKEN \
+            -e SONAR_HOST_URL=http://localhost:9000 \
+            -v "$PWD:/usr/src" sonarsource/sonar-scanner-cli \
+            -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300
+
+      # The default gate only judges NEW code, which is empty on a fresh server.
+      # So also enforce the assignment's rule directly: no bugs, no vulnerabilities.
+      - name: Fail on any bug or vulnerability
+        run: |
+          M=$(curl -fsS -u "$SONAR_TOKEN:" \
+            "http://localhost:9000/api/measures/component?component=task-manager&metricKeys=bugs,vulnerabilities,coverage")
+          echo "$M" | jq -r '.component.measures[] | "\(.metric) = \(.value)"'
+          bugs=$(echo "$M" | jq -r '.component.measures[] | select(.metric=="bugs") | .value')
+          vulns=$(echo "$M" | jq -r '.component.measures[] | select(.metric=="vulnerabilities") | .value')
+          [ "$bugs" = "0" ] && [ "$vulns" = "0" ]
+
+  # ----------------------------------------------------------- 4. build/push
+  build:
+    needs: [sonar]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write          # needed to push to GitHub Container Registry
+    steps:
+      - uses: actions/checkout@v4
+      # Registry names must be lower-case; the repo name may not be.
+      - name: Work out the image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}   # built in; no secret to create
+      - name: Build (and push on main)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ----------------------------------------------------------------- 5. deploy
+  # "Deploy" here = start the WHOLE stack (Nginx, 2 app replicas, Postgres) from
+  # the exact image that was just pushed, on this CI machine, and smoke-test it.
+  # ASSUMES: no real server exists. To deploy somewhere real, replace the
+  # "Start the stack" step with e.g. an SSH + "docker compose pull && up -d".
+  deploy:
+    needs: [build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Work out the image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare certificate and throwaway secrets
+        run: |
+          mkdir -p nginx/certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout nginx/certs/localhost.key -out nginx/certs/localhost.crt \
+            -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 12)"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+          } > .env
+
+      # Pull the pushed image and give it the name docker-compose.yml expects,
+      # then start WITHOUT rebuilding, so exactly this image is what runs.
+      - name: Start the stack from the pushed image
+        run: |
+          docker pull "$IMAGE:${{ github.sha }}"
+          docker tag "$IMAGE:${{ github.sha }}" task-manager:latest
+          docker compose up -d --no-build
+          for i in $(seq 1 60); do
+            curl -fsk https://localhost/health && exit 0
+            sleep 3
+          done
+          echo "stack did not become healthy"; exit 1
+
+      - name: Smoke test through Nginx
+        run: |
+          PW="Ci-$(openssl rand -hex 10)"
+          docker compose exec -T -e PW="$PW" app python - <<'PY'
+          import os
+          from app.db import SessionLocal
+          from app.schemas.user import UserCreateByAdmin
+          from app.services.users import create_user
+          with SessionLocal() as db:
+              create_user(db, UserCreateByAdmin(email="ci-admin@example.com", full_name="CI Admin",
+                                                password=os.environ["PW"], role="admin"), "admin")
+          PY
+          TOKEN=$(curl -fsk -X POST https://localhost/auth/login -d "username=ci-admin@example.com" \
+            --data-urlencode "password=$PW" | jq -r .access_token)
+          echo "::add-mask::$TOKEN"
+          curl -fsk -H "Authorization: Bearer $TOKEN" https://localhost/users/me | jq -r '"\(.email) \(.role)"'
+          # HTTP must redirect to HTTPS
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/health)" = "301"
+          # Load balancing: 20 requests must reach both app replicas
+          replicas=$(for i in $(seq 1 20); do
+            curl -sk -D - -o /dev/null https://localhost/health | tr -d '\r' | grep -i '^x-upstream-addr'
+          done | sort -u | wc -l)
+          echo "distinct replicas that answered: $replicas"
+          [ "$replicas" -ge 2 ]
+
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --tail=80
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

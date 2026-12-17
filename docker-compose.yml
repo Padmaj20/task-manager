@@ -1,0 +1,98 @@
+# Runs Nginx + 2 app replicas + Postgres.   Start:  docker compose up -d --build
+# Then open https://localhost/docs  (self-signed certificate: the browser warns once).
+#
+# Needs these two values in your .env file (compose reads it automatically):
+#   POSTGRES_PASSWORD=...   (use letters/digits only; it is placed inside a URL)
+#   JWT_SECRET=...          (32+ characters)
+# And the certificate in nginx/certs/ (see README / Step 4 notes to regenerate it).
+#
+# ASSUMES: POSTGRES_PASSWORD has no URL-special characters (@ : / ? # %).
+#          If it does, the DATABASE_URL below breaks and the app can't connect.
+# ASSUMES: postgres:18 and nginx:1.30-alpine exist on Docker Hub.
+
+# Own project name so this stack never collides with the SonarQube stack
+# (docker-compose.sonar.yml), which would otherwise share the folder-name project.
+name: task-manager-app
+
+# Settings shared by the migrate job and the app replicas.
+x-app-environment: &app-environment
+  # "db" is the service name below; Docker's network resolves it.
+  DATABASE_URL: postgresql+psycopg://taskmanager:${POSTGRES_PASSWORD}@db:5432/taskmanager
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+  JWT_ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: "30"
+  # Users reach the app over HTTPS (via Nginx), so mark the admin cookie Secure.
+  ADMIN_COOKIE_SECURE: "true"
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: taskmanager
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: taskmanager
+    volumes:
+      # Postgres 18 images keep data under /var/lib/postgresql.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskmanager -d taskmanager"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Come back after a PC / Docker Desktop restart, like the app and Nginx do.
+    # Without this the app starts but every request that touches data fails.
+    restart: unless-stopped
+    # No "ports:" on purpose: only the app containers need the database, and
+    # this avoids clashing with the Postgres already running on your PC.
+
+  # One-off job: apply database migrations ONCE, then exit. Running them here
+  # (instead of inside every app container) means the 2 replicas can't race
+  # each other when they start together.
+  migrate:
+    build: .
+    image: task-manager:latest
+    command: ["alembic", "upgrade", "head"]
+    environment: *app-environment
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      disable: true   # the image's web health check makes no sense for a job
+
+  app:
+    build: .
+    image: task-manager:latest
+    # --proxy-headers: trust X-Forwarded-Proto/For from Nginx, so the app knows
+    # the request was HTTPS and builds correct redirect URLs.
+    # ASSUMES: "*" is safe because the app has no published port: the only thing
+    # that can reach it is Nginx on the internal Docker network. If you ever
+    # publish the app's port directly, restrict this to Nginx's address.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--proxy-headers", "--forwarded-allow-ips", "*"]
+    environment: *app-environment
+    deploy:
+      replicas: 2      # two identical copies; Nginx spreads requests across them
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # "expose" = reachable by other containers only (Nginx), NOT from your PC.
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.30-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      app:
+        condition: service_healthy   # don't send traffic until the replicas are up
+    restart: unless-stopped
+
+volumes:
+  pgdata:
